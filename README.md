@@ -20,16 +20,15 @@ supermarket/
    psql -U postgres -h localhost -d supermarket -f schema.sql
    psql -U postgres -h localhost -d supermarket -f migrations/002_finish_backend.sql
    psql -U postgres -h localhost -d supermarket -f migrations/003_security.sql
-   psql -U postgres -h localhost -d supermarket -f migrations/004_pin.sql
    ```
-4. Copy `.env.example` to `.env` and fill it in: `DATABASE_URL`, a long random `JWT_SECRET`. Never commit `.env`.
+4. Copy `.env.example` to `.env` and fill it in: `DATABASE_URL`, a random `JWT_SECRET` of at least 32 characters. Never commit `.env`. Behind a proxy or load balancer, also set `TRUST_PROXY=1`.
 5. Start the backend:
    ```
    npm install
    npm run seed
    node server.js
    ```
-   The seed makes a demo shop: shop `demo`, user `admin`, password `ChangeMe123!`. Change that password before any real use.
+   The seed makes a demo shop: shop `demo`, user `admin`. The password is `ADMIN_PASSWORD` from `.env`, or a random one printed once by the seed. `node reset-admin.js` sets a new one the same way.
 6. In `frontend`:
    ```
    npm install
@@ -42,7 +41,7 @@ supermarket/
 With the backend running, in a second terminal in `backend`:
 ```
 npm run seed:test
-npm run smoke
+ADMIN_PASSWORD=yourpassword npm run smoke
 ```
 `seed:test` adds a second shop so the smoke test can prove one shop never sees another's data. Every line should say PASS.
 
