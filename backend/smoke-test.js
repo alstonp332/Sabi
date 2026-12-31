@@ -1,5 +1,7 @@
 // Checks the main backend flows. Start the server first, then run: npm run smoke
-// Needs the demo shop from `npm run seed`. If you changed the admin password: set ADMIN_PASSWORD=yourpassword
+// Needs the demo shop from `npm run seed` and the second shop from `npm run seed:test`.
+// Set ADMIN_PASSWORD to the demo admin password printed by the seed.
+// Logins are rate limited, so restart the server if you run this more than twice in 15 minutes.
 const BASE = process.env.API || 'http://localhost:3000';
 const { randomUUID } = require('crypto');
 let pass = 0, fail = 0;
@@ -7,10 +9,10 @@ const check = (name, ok, extra = '') => {
   ok ? pass++ : fail++;
   console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok ? '' : '   ' + extra));
 };
-async function call(method, path, body, token) {
+async function call(method, path, body, token, headers = {}) {
   const r = await fetch(BASE + path, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   let data = null;
@@ -19,8 +21,9 @@ async function call(method, path, body, token) {
 }
 
 (async () => {
+  if (!process.env.ADMIN_PASSWORD) { console.log('Set ADMIN_PASSWORD first'); process.exitCode = 1; return; }
   const login = await call('POST', '/auth/login',
-    { shop: 'demo', username: 'admin', password: process.env.ADMIN_PASSWORD || 'Pwmnb123!' });
+    { shop: 'demo', username: 'admin', password: process.env.ADMIN_PASSWORD });
   check('admin can log in', login.status === 200, JSON.stringify(login.data));
   if (login.status !== 200) { process.exitCode = 1; return; }
   const t = login.data.token;
@@ -73,6 +76,57 @@ async function call(method, path, body, token) {
   check('cashier cannot create users', (await call('POST', '/users', {}, ct)).status === 403);
   await call('PATCH', `/users/${mk.data.id}`, { active: false }, t);
   check('disabled cashier is locked out at once', (await call('GET', '/products', null, ct)).status === 401);
+
+
+  // Prices and quantities are checked on the server
+  const sync = async (sale, token = t, headers) =>
+    (await call('POST', '/sales/sync', { sales: [{ id: randomUUID(), ...sale }] }, token, headers)).data;
+  const line = (qty, unit_price = rice.price_minor, product_id = rice.id) => ({ product_id, qty, unit_price });
+  const todayTotal = async () => (await call('GET', '/reports/sales', null, t)).data.reduce((s, d) => s + d.total_minor, 0);
+  const before = await todayTotal();
+  const cheap = await sync({ items: [line(1, 0)] });
+  check('a sale at a made-up price is accepted', cheap.accepted.length === 1, JSON.stringify(cheap));
+  check('the total uses the server price, not the till price', (await todayTotal()) - before === rice.price_minor);
+  check('the price difference is flagged', (await call('GET', '/flags', null, t)).data
+    .some((f) => f.action === 'price_mismatch' && f.details.sale_id === cheap.accepted[0]));
+  const s0 = await stockOf();
+  check('the same item on two lines is added together', (await sync({ items: [line(1), line(1)] })).accepted.length === 1);
+  check('stock goes down by both lines', (await stockOf()) === s0 - 2);
+  check('part of a piece item is refused', (await sync({ items: [line(0.5)] })).rejected[0]?.reason === 'bad_item');
+  check('a sale dated years ago is refused',
+    (await sync({ sold_at: '2001-01-01T00:00:00Z', items: [line(1)] })).rejected[0]?.reason === 'bad_date');
+  check('a sale dated in the future is refused',
+    (await sync({ sold_at: new Date(Date.now() + 864e5).toISOString(), items: [line(1)] })).rejected[0]?.reason === 'bad_date');
+
+  // Another shop's data cannot be seen or changed (needs `npm run seed:test`)
+  const OTHER = '00000000-0000-4000-8000-000000000001';
+  check('other shop: barcode lookup finds nothing', (await call('GET', '/products/barcode/0000000000001', null, t)).status === 404);
+  check('other shop: price cannot be changed', (await call('PATCH', `/products/${OTHER}/price`, { price_minor: 1 }, t)).status === 404);
+  check('other shop: stock cannot be received', (await call('POST', '/stock/receive', { items: [{ product_id: OTHER, qty: 1 }] }, t)).status === 400);
+  check('other shop: its products cannot be sold', (await sync({ items: [line(1, 500, OTHER)] })).rejected[0]?.reason === 'bad_item');
+
+  // Tills: a sale naming a till needs that till's key from pairing
+  const till = await call('POST', '/tills', { name: 'Smoke till ' + Date.now() }, t);
+  const code = (await call('POST', `/tills/${till.data.id}/pairing-code`, null, t)).data.code;
+  const paired = await call('POST', '/tills/pair', { shop: 'demo', code });
+  check('a tablet can pair with a code', paired.status === 200 && !!paired.data.till_key, JSON.stringify(paired.data));
+  check('a sale naming a till without its key is refused',
+    (await sync({ till_id: till.data.id, items: [line(1)] })).rejected[0]?.reason === 'till_key');
+  check('a sale from the paired tablet is accepted',
+    (await sync({ till_id: till.data.id, items: [line(1)] }, t, { 'X-Till-Key': paired.data.till_key })).accepted.length === 1);
+  check('a pairing code works only once', (await call('POST', '/tills/pair', { shop: 'demo', code })).status === 400);
+
+  // Sign-in safety
+  const u2 = 'cashier2_' + Date.now();
+  const mk2 = await call('POST', '/users', { username: u2, name: 'Test Cashier 2', role: 'cashier', password: 'Cashier-Pass-1' }, t);
+  const old = (await call('POST', '/auth/login', { shop: 'demo', username: u2, password: 'Cashier-Pass-1' })).data.token;
+  await call('PATCH', `/users/${mk2.data.id}`, { password: 'Cashier-Pass-2' }, t);
+  check('old sign-in stops working after a password reset', (await call('GET', '/products', null, old)).status === 401);
+  for (let i = 0; i < 5; i++) await call('POST', '/auth/login', { shop: 'demo', username: u2, password: 'wrong-password' });
+  check('5 wrong passwords slow down that address for that account',
+    (await call('POST', '/auth/login', { shop: 'demo', username: u2, password: 'Cashier-Pass-2' })).status === 429);
+  check('other accounts can still sign in', (await call('POST', '/auth/login',
+    { shop: 'demo', username: 'admin', password: process.env.ADMIN_PASSWORD })).status === 200);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exitCode = fail ? 1 : 0;

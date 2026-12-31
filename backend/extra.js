@@ -2,10 +2,9 @@
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
 
-module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID }) {
+module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID, MAX_QTY, sha, str, optStr, goodPassword }) {
   const bad = (res) => res.status(400).json({ error: 'bad_request' });
   const nf = (res) => res.status(404).json({ error: 'not_found' });
-  const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
   const DATE = /^\d{4}-\d{2}-\d{2}$/;
   const range = (q) => [
     DATE.test(q.from) ? q.from : new Date(Date.now() - 6 * 864e5).toISOString().slice(0, 10),
@@ -24,15 +23,18 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
     const { name, role, active, password } = req.body || {};
     if (!UUID.test(req.params.id)) return bad(res);
     if (role !== undefined && !['cashier', 'manager', 'admin'].includes(role)) return bad(res);
-    if (password !== undefined && (typeof password !== 'string' || password.length < 8)) return bad(res);
+    if (password !== undefined && !goodPassword(password)) return bad(res);
+    if (name !== undefined && !str(name)) return bad(res);
     if (req.params.id === req.user.uid && (active === false || (role && role !== req.user.role)))
       return res.status(400).json({ error: 'cannot_change_self' });
     const hash = password ? await bcrypt.hash(password, 12) : null;
     const r = await pool.query(
       `update users set name=coalesce($3,name), role=coalesce($4,role), active=coalesce($5,active),
-       password_hash=coalesce($6,password_hash), failed_attempts=0, locked_until=null
+       password_hash=coalesce($6,password_hash), failed_attempts=0, locked_until=null,
+       token_version=token_version + $7::int
        where id=$1 and supermarket_id=$2`,
-      [req.params.id, req.user.sm, name ?? null, role ?? null, typeof active === 'boolean' ? active : null, hash]);
+      [req.params.id, req.user.sm, name ?? null, role ?? null, typeof active === 'boolean' ? active : null, hash,
+       hash || role !== undefined || active === false ? 1 : 0]);
     if (!r.rowCount) return nf(res);
     await audit(pool, req.user.sm, req.user.uid, 'user_updated',
       { id: req.params.id, role, active, password_reset: !!password });
@@ -48,7 +50,7 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
 
   app.post('/tills', auth, need('admin'), wrap(async (req, res) => {
     const name = (req.body || {}).name;
-    if (typeof name !== 'string' || !name.trim()) return bad(res);
+    if (!str(name)) return bad(res);
     const { rows } = await pool.query('insert into tills (supermarket_id, name) values ($1,$2) returning id', [req.user.sm, name.trim()]);
     await audit(pool, req.user.sm, req.user.uid, 'till_created', { id: rows[0].id, name });
     res.status(201).json({ id: rows[0].id });
@@ -56,7 +58,7 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
 
   app.patch('/tills/:id', auth, need('admin'), wrap(async (req, res) => {
     const { name, active } = req.body || {};
-    if (!UUID.test(req.params.id)) return bad(res);
+    if (!UUID.test(req.params.id) || (name !== undefined && !str(name))) return bad(res);
     const r = await pool.query(
       'update tills set name=coalesce($3,name), active=coalesce($4,active) where id=$1 and supermarket_id=$2',
       [req.params.id, req.user.sm, name ?? null, typeof active === 'boolean' ? active : null]);
@@ -79,18 +81,21 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
     res.json({ code, expires_in_minutes: 10 });
   }));
 
+  // The tablet gets a secret key back. It must send it as X-Till-Key with every sale that names this till.
+  // Pairing again gives a new key and the old tablet stops working.
   app.post('/tills/pair', rateLimit({ windowMs: 15 * 60 * 1000, max: 20 }), wrap(async (req, res) => {
     const { shop, code } = req.body || {};
-    if (typeof shop !== 'string' || typeof code !== 'string') return bad(res);
+    if (typeof shop !== 'string' || typeof code !== 'string' || code.length > 20) return bad(res);
+    const key = crypto.randomBytes(32).toString('base64url');
     const { rows } = await pool.query(
-      `update tills t set pairing_hash=null, pairing_expires=null, paired_at=now()
+      `update tills t set pairing_hash=null, pairing_expires=null, paired_at=now(), device_key_hash=$3
        from supermarkets s
        where s.id=t.supermarket_id and s.code=$1 and s.active and t.active
          and t.pairing_hash=$2 and t.pairing_expires > now()
-       returning t.id, t.name, t.supermarket_id`, [shop, sha(code.trim().toUpperCase())]);
+       returning t.id, t.name, t.supermarket_id`, [shop, sha(code.trim().toUpperCase()), sha(key)]);
     if (!rows[0]) return res.status(400).json({ error: 'invalid_code' });
     await audit(pool, rows[0].supermarket_id, null, 'till_paired', { till_id: rows[0].id });
-    res.json({ till_id: rows[0].id, name: rows[0].name });
+    res.json({ till_id: rows[0].id, name: rows[0].name, till_key: key });
   }));
 
   // ---------- Products ----------
@@ -98,7 +103,9 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
     const { name, barcode, category, sold_by, reorder_level, active } = req.body || {};
     if (!UUID.test(req.params.id)) return bad(res);
     if (sold_by !== undefined && !['piece', 'weight'].includes(sold_by)) return bad(res);
-    if (reorder_level !== undefined && !(reorder_level >= 0)) return bad(res);
+    if (reorder_level !== undefined && (typeof reorder_level !== 'number' || !(reorder_level >= 0) || reorder_level > MAX_QTY))
+      return bad(res);
+    if ((name !== undefined && !str(name)) || !optStr(barcode, 64) || !optStr(category)) return bad(res);
     const r = await pool.query(
       `update products set name=coalesce($3,name), barcode=coalesce($4,barcode), category=coalesce($5,category),
        sold_by=coalesce($6,sold_by), reorder_level=coalesce($7,reorder_level), active=coalesce($8,active)
@@ -106,14 +113,16 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
       [req.params.id, req.user.sm, name ?? null, barcode ?? null, category ?? null, sold_by ?? null,
        reorder_level ?? null, typeof active === 'boolean' ? active : null]);
     if (!r.rowCount) return nf(res);
-    await audit(pool, req.user.sm, req.user.uid, 'product_updated', { id: req.params.id, ...req.body });
+    await audit(pool, req.user.sm, req.user.uid, 'product_updated',
+      { id: req.params.id, name, barcode, category, sold_by, reorder_level, active });
     res.json({ ok: true });
   }));
 
   // ---------- Voids (manager) ----------
   app.post('/sales/:id/void', auth, need('manager'), wrap(async (req, res) => {
     const reason = (req.body || {}).reason;
-    if (!UUID.test(req.params.id) || typeof reason !== 'string' || reason.trim().length < 3) return bad(res);
+    if (!UUID.test(req.params.id) || typeof reason !== 'string' || reason.trim().length < 3 || reason.length > 500)
+      return bad(res);
     const c = await pool.connect();
     try {
       await c.query('begin');
@@ -148,8 +157,8 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
   // ---------- Stock ----------
   app.post('/stock/adjust', auth, need('manager'), wrap(async (req, res) => {
     const { product_id, qty_change, note } = req.body || {};
-    if (!UUID.test(product_id) || typeof qty_change !== 'number' || !qty_change ||
-        typeof note !== 'string' || note.trim().length < 3) return bad(res);
+    if (!UUID.test(product_id) || typeof qty_change !== 'number' || !qty_change || Math.abs(qty_change) > MAX_QTY ||
+        typeof note !== 'string' || note.trim().length < 3 || note.length > 500) return bad(res);
     const r = await pool.query(
       `insert into stock_movements (supermarket_id, product_id, quantity_change, reason, user_id, note)
        select $1::uuid, id, $3::numeric, 'adjustment', $4::uuid, $5::text
@@ -168,7 +177,8 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
     try {
       await c.query('begin');
       for (const i of items) {
-        if (!UUID.test(i.product_id) || typeof i.counted !== 'number' || i.counted < 0) throw new Error('bad_item');
+        if (!i || !UUID.test(i.product_id) || typeof i.counted !== 'number' || !(i.counted >= 0) || i.counted > MAX_QTY)
+          throw new Error('bad_item');
         const cur = (await c.query(
           `select coalesce(sum(m.quantity_change),0) as q from products p
            left join stock_movements m on m.product_id=p.id
@@ -185,7 +195,11 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
       await audit(c, req.user.sm, req.user.uid, 'stock_counted', { lines: items.length, differences });
       await c.query('commit');
       res.status(201).json({ differences });
-    } catch (e) { await c.query('rollback').catch(() => {}); res.status(400).json({ error: e.message }); }
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      if (e.message !== 'bad_item') throw e;
+      res.status(400).json({ error: 'bad_item' });
+    }
     finally { c.release(); }
   }));
 
@@ -200,12 +214,13 @@ module.exports = function ({ app, pool, auth, need, wrap, audit, bcrypt, UUID })
 
   // ---------- Flags ----------
   app.post('/flags/:id/resolve', auth, need('manager'), wrap(async (req, res) => {
-    if (!/^\d+$/.test(req.params.id)) return bad(res);
+    const note = (req.body || {}).note;
+    if (!/^\d{1,18}$/.test(req.params.id) || !optStr(note, 500)) return bad(res);
     const r = await pool.query(
       `insert into flag_resolutions (audit_id, supermarket_id, user_id, note)
        select id, supermarket_id, $3::uuid, $4::text from audit_log
        where id=$1 and supermarket_id=$2 and action in ('negative_stock','price_mismatch')
-       on conflict do nothing`, [req.params.id, req.user.sm, req.user.uid, (req.body || {}).note || null]);
+       on conflict do nothing`, [req.params.id, req.user.sm, req.user.uid, note || null]);
     if (!r.rowCount) return nf(res);
     res.json({ ok: true });
   }));
