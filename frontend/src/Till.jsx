@@ -17,7 +17,10 @@ export default function Till({ user, onSignOut }) {
   useEffect(() => {
     api('GET', '/products').then((r) => (r.ok ? setProducts(r.data) : setMsg('Could not load products')));
   }, []);
-  useEffect(() => { if (!paying) scan.current?.focus(); }, [paying, cart]);
+  // Keep the scanner ready, but not while the cashier is typing a weight
+  useEffect(() => {
+    if (!paying && !document.activeElement?.classList.contains('weight')) scan.current?.focus();
+  }, [paying, cart]);
 
   const total = cart.reduce((s, l) => s + Math.round(l.qty * l.p.price_minor), 0);
   const isWeight = (p) => p.sold_by === 'weight';
