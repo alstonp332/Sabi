@@ -42,7 +42,7 @@ export default function Till({ user, onSignOut }) {
     setMsg('');
   };
   const step = (id, d) =>
-    editCart((c) => c.map((l) => (l.p.id === id ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0));
+    editCart((c) => c.map((l) => (l.p.id === id ? { ...l, qty: l.qty + d } : l)).filter((l) => l.p.id !== id || l.qty > 0));
   const remove = (id) => editCart((c) => c.filter((l) => l.p.id !== id));
   const weigh = (id, w) => {
     const qty = Math.round(Number(w) * 1000) / 1000;
